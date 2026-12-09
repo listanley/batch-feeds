@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""The Batch tag-feed bridge.
+
+deeplearning.ai sits behind a Cloudflare challenge that blocks plain server
+fetches (the rss-reader Zo app gets HTTP 403). Hermes' web_extract fetcher
+passes the challenge, so this script:
+
+  1. reads the three tag pages (letters / data-points / research),
+  2. fetches full text + publication date for NEW articles only (state.json),
+  3. builds RSS 2.0 with <content:encoded> full HTML (reader renders it and
+     can AI-summarize/translate without fetching the blocked article page),
+  4. pushes to github.com/listanley/batch-feeds (public) -> raw URLs are
+     subscribed in the rss-reader app.
+
+Run inside execute_code (needs hermes_tools.web_extract):
+    import sys; sys.path.insert(0, '/root/projects/batch-feeds')
+    import update; update.main()
+
+Stdlib only. Never pushes an empty feed: on fetch failure the previous XML
+is kept and the error is reported.
+"""
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from hermes_tools import web_extract
+
+ROOT = Path(__file__).resolve().parent
+TAGS = {
+    "letters": ("Letters — Andrew Ng", "https://www.deeplearning.ai/the-batch/tag/letters"),
+    "data-points": ("Data Points", "https://www.deeplearning.ai/the-batch/tag/data-points"),
+    "research": ("Machine Learning Research", "https://www.deeplearning.ai/the-batch/tag/research"),
+}
+MAX_ITEMS = 20
+ITEM_RE = re.compile(
+    r"!\[[^\]]*\]\((?P<img>[^)\s]+)[^)]*\)\s*\n+"
+    r"\[[^\]]+\]\([^)]+\)\s*\n+"
+    r"### \[(?P<title>[^\]]+)\]\((?P<link>https://www\.deeplearning\.ai/the-batch/[^)]+)\)\s*\n+"
+    r"(?P<excerpt>[^\n#]+)"
+)
+
+
+def log(msg):
+    print(f"[batch-feeds] {msg}", flush=True)
+
+
+def fetch(urls):
+    """web_extract in batches of 5; return {url: content} for successes."""
+    out = {}
+    for i in range(0, len(urls), 5):
+        batch = urls[i:i + 5]
+        res = web_extract(batch, char_limit=30000)
+        for r in res.get("results", []):
+            if r.get("content") and not r.get("error"):
+                out[r["url"]] = r["content"]
+            else:
+                log(f"FETCH FAIL {r.get('url')}: {r.get('error')}")
+    return out
+
+
+def parse_tag_page(md):
+    items = []
+    for m in ITEM_RE.finditer(md):
+        items.append({
+            "title": m.group("title").strip(),
+            "link": m.group("link").strip(),
+            "excerpt": m.group("excerpt").strip(),
+            "image": m.group("img").strip(),
+        })
+    return items
+
+
+def parse_article(md):
+    """Return (iso_date or None, body_markdown)."""
+    date = None
+    m = re.search(r"^Published:\s*(\d{4}-\d{2}-\d{2})", md, re.M)
+    if m:
+        date = m.group(1)
+    # body starts after the metadata header (URL:/Published:/Author: lines)
+    lines = md.split("\n")
+    start = 0
+    for i, ln in enumerate(lines[:12]):
+        if ln.startswith(("URL:", "Published:", "Author:")):
+            start = i + 1
+    body = "\n".join(lines[start:]).strip()
+    # drop duplicated title / "Published Mon DD, YYYY" lines at the top
+    body = re.sub(r"^(#[^\n]*\n+)+", "", body)
+    body = re.sub(r"^Published\s+[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\s*\n+", "", body)
+    body = re.sub(r"\n*©\s*\d{4}\s*DeepLearning\.AI\s*$", "", body)
+    return date, body.strip()
+
+
+def md_to_html(md):
+    """Minimal markdown -> HTML (paragraphs, headings, lists, emphasis, links, images)."""
+    def inline(s):
+        s = escape(s)
+        s = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)[^)]*\)", r'<img src="\2" alt="\1">', s)
+        s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)[^)]*\)", r'<a href="\2">\1</a>', s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", s)
+        return s
+
+    html, para, in_list = [], [], False
+    for ln in md.split("\n"):
+        s = ln.strip()
+        if not s:
+            if para:
+                html.append("<p>" + inline(" ".join(para)) + "</p>")
+                para = []
+            if in_list:
+                html.append("</ul>")
+                in_list = False
+            continue
+        m = re.match(r"^(#{1,4})\s+(.*)$", s)
+        if m:
+            if para:
+                html.append("<p>" + inline(" ".join(para)) + "</p>")
+                para = []
+            if in_list:
+                html.append("</ul>")
+                in_list = False
+            lvl = min(len(m.group(1)) + 2, 6)
+            html.append(f"<h{lvl}>" + inline(m.group(2)) + f"</h{lvl}>")
+            continue
+        m = re.match(r"^[-*•]\s+(.*)$", s)
+        if m:
+            if para:
+                html.append("<p>" + inline(" ".join(para)) + "</p>")
+                para = []
+            if not in_list:
+                html.append("<ul>")
+                in_list = True
+            html.append("<li>" + inline(m.group(1)) + "</li>")
+            continue
+        if in_list:
+            html.append("</ul>")
+            in_list = False
+        para.append(s)
+    if para:
+        html.append("<p>" + inline(" ".join(para)) + "</p>")
+    if in_list:
+        html.append("</ul>")
+    return "\n".join(html)
+
+
+def rfc822(iso):
+    if not iso:
+        return None
+    try:
+        dt = datetime.strptime(iso, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
+        return format_datetime(dt)
+    except ValueError:
+        return None
+
+
+def build_rss(tag, label, items):
+    now = format_datetime(datetime.now(timezone.utc))
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">',
+        "<channel>",
+        f"<title>The Batch — {escape(label)}</title>",
+        f"<link>{TAGS[tag][1]}</link>",
+        f"<description>DeepLearning.AI The Batch, {escape(label)} section. Bridge feed generated by Hermes (deeplearning.ai blocks direct server fetches).</description>",
+        f"<lastBuildDate>{now}</lastBuildDate>",
+    ]
+    for it in items:
+        parts.append("<item>")
+        parts.append(f"<title>{escape(it['title'])}</title>")
+        parts.append(f"<link>{escape(it['link'])}</link>")
+        parts.append(f"<guid isPermaLink=\"true\">{escape(it['link'])}</guid>")
+        pd = rfc822(it.get("date"))
+        if pd:
+            parts.append(f"<pubDate>{pd}</pubDate>")
+        parts.append(f"<description>{escape(it.get('excerpt') or it['title'])}</description>")
+        body_html = it.get("body_html") or ""
+        if body_html:
+            parts.append("<content:encoded><![CDATA[" + body_html.replace("]]>", "]]&gt;") + "]]></content:encoded>")
+        if it.get("image"):
+            parts.append(f'<media:content url="{escape(it["image"], {chr(34): "&quot;"})}" medium="image"/>')
+        parts.append("</item>")
+    parts.append("</channel></rss>")
+    return "\n".join(parts)
+
+
+def git(*args):
+    r = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def main():
+    state_path = ROOT / "state.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    pages = fetch([u for _, u in TAGS.values()])
+    if len(pages) < len(TAGS):
+        missing = [t for t, (_, u) in TAGS.items() if u not in pages]
+        log(f"WARNING: tag pages missing: {missing} — keeping their previous XML")
+
+    # collect new article URLs across tags
+    parsed, new_urls = {}, []
+    for tag, (_, url) in TAGS.items():
+        if url not in pages:
+            continue
+        items = parse_tag_page(pages[url])
+        if not items:
+            log(f"WARNING: 0 items parsed for {tag} — keeping previous XML")
+            continue
+        parsed[tag] = items
+        known = state.get(tag, {})
+        for it in items:
+            if it["link"] not in known:
+                new_urls.append(it["link"])
+    new_urls = list(dict.fromkeys(new_urls))
+    log(f"new articles to fetch: {len(new_urls)}")
+    articles = fetch(new_urls) if new_urls else {}
+
+    changed = False
+    for tag, items in parsed.items():
+        known = state.get(tag, {})
+        merged = []
+        for it in items[:MAX_ITEMS]:
+            prev = known.get(it["link"])
+            if prev:
+                merged.append(prev)
+                continue
+            art = articles.get(it["link"])
+            if art:
+                date, body = parse_article(art)
+                it = {**it, "date": date, "body_html": md_to_html(body)}
+            else:
+                log(f"no body for {it['link']} — excerpt only")
+            merged.append(it)
+            known[it["link"]] = it
+            changed = True
+        # prune state to what we keep
+        keep = {it["link"] for it in merged}
+        state[tag] = {k: v for k, v in known.items() if k in keep}
+        xml = build_rss(tag, TAGS[tag][0], merged)
+        out = ROOT / f"{tag}.xml"
+        if not out.exists() or out.read_text() != xml:
+            out.write_text(xml)
+            changed = True
+        log(f"{tag}: {len(merged)} items, dated {sum(1 for i in merged if i.get('date'))}")
+
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    if changed:
+        git("add", "-A")
+        status = git("status", "--porcelain")
+        if status:
+            git("commit", "-m", f"feed update {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC")
+            git("push", "origin", "main")
+            log("pushed to GitHub")
+        else:
+            log("no effective change")
+    else:
+        log("no change — nothing pushed")
+    return {"changed": changed, "tags": {t: len(state.get(t, {})) for t in TAGS}}
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+    print(main())
