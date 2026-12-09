@@ -132,32 +132,29 @@ MONTHS.update({m[:3].lower(): v for m, v in list(MONTHS.items()) if len(m) > 3})
 def parse_article(md):
     """Return (iso_date or None, body_markdown).
 
-    Two extractor layouts: with a 'Published: YYYY-MM-DD' metadata header,
-    or bare page text with an inline 'Published Dec 04, 2026' line. A real
-    article always has one of these; nav-chrome/challenge pages have neither,
-    so date=None doubles as the validity gate.
+    Extractor variants: 'Published: YYYY-MM-DD' metadata header, inline
+    'Published Dec 04, 2026', or 'Published\\n[Nov 27, 2026](url)' with the
+    date on the next line / inside a link. Nav-chrome/challenge pages have
+    none of these and fail the prose gate below.
     """
+    if not md:
+        return None, ""
     date = None
-    m = re.search(r"^Published:\s*(\d{4}-\d{2}-\d{2})", md, re.M)
+    cut = 0
+    m = re.search(r"Published:\s*(\d{4}-\d{2}-\d{2})", md[:600])
     if m:
         date = m.group(1)
-    lines = md.split("\n")
-    # cut everything up to & incl. the last 'Published ...' line in the head
-    cut = 0
-    for i, ln in enumerate(lines[:15]):
-        pm = re.match(r"^Published:?\s+([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s+(\d{4})", ln.strip())
-        if pm:
-            mon = MONTHS.get(pm.group(1).lower())
-            if mon:
-                date = date or f"{pm.group(3)}-{mon:02d}-{int(pm.group(2)):02d}"
-            cut = i + 1
-        elif ln.strip().startswith("Published:"):
-            cut = i + 1
-    if date is None:
-        # no Published line: could be a bare variant or nav-chrome garbage.
-        # Keep the text; the prose gate below decides.
-        pass
-    body = "\n".join(lines[cut:]).strip()
+        cut = m.end()
+    m2 = re.search(
+        r"Published:?\s*\[?\s*([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})",
+        md[:1200])
+    if m2:
+        mon = MONTHS.get(m2.group(1).lower())
+        if mon:
+            date = date or f"{m2.group(3)}-{mon:02d}-{int(m2.group(2)):02d}"
+            cut = max(cut, m2.end())
+    body = md[cut:].strip()
+    body = re.sub(r"^\]\([^)]*\)\s*", "", body)  # leftover link tail
     body = re.sub(r"^(#[^\n]*\n+)+", "", body)
     body = re.sub(r"\n*©\s*\d{4}\s*DeepLearning\.AI\s*$", "", body)
     # prose gate: nav/challenge pages are link lists, articles are prose
@@ -298,12 +295,36 @@ def main():
         parsed[tag] = items
         known = state.get(tag, {})
         for it in items:
-            prev = known.get(it["link"])
-            if not (prev and prev.get("date") and prev.get("body_html")):
+            prev = known.get(it["link"]) or {}
+            if not prev.get("body_html"):
                 new_urls.append(it["link"])
     new_urls = list(dict.fromkeys(new_urls))
     log(f"new articles to fetch: {len(new_urls)}")
     articles = fetch(new_urls) if new_urls else {}
+
+    # Cache-buster round: the extractor cache keeps serving dateless
+    # variants for some URLs; a query suffix forces a fresh render.
+    bust = []
+    for tag, items in parsed.items():
+        known = state.get(tag, {})
+        for it in items[:MAX_ITEMS]:
+            prev = known.get(it["link"]) or {}
+            art = articles.get(it["link"])
+            adate, body = parse_article(art) if art else (None, "")
+            have_date = adate or it.get("date") or prev.get("date") or image_date(it.get("image") or prev.get("image"))
+            have_body = bool(body or prev.get("body_html"))
+            if not (have_date and have_body):
+                bust.append(it["link"])
+    bust = list(dict.fromkeys(bust))
+    if bust:
+        log(f"cache-buster retry: {len(bust)}")
+        fresh = fetch([u + "?hb=2" for u in bust])
+        for u in bust:
+            c = fresh.get(u + "?hb=2")
+            if c:
+                d2, b2 = parse_article(c)
+                if d2 and b2:
+                    articles[u] = c
 
     changed = False
     for tag, items in parsed.items():
