@@ -154,11 +154,28 @@ def parse_article(md):
         elif ln.strip().startswith("Published:"):
             cut = i + 1
     if date is None:
-        return None, ""
+        # no Published line: could be a bare variant or nav-chrome garbage.
+        # Keep the text; the prose gate below decides.
+        pass
     body = "\n".join(lines[cut:]).strip()
     body = re.sub(r"^(#[^\n]*\n+)+", "", body)
     body = re.sub(r"\n*©\s*\d{4}\s*DeepLearning\.AI\s*$", "", body)
+    # prose gate: nav/challenge pages are link lists, articles are prose
+    prose = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "", body)
+    prose = re.sub(r"[#*>\-|`]", "", prose)
+    if len(prose.strip()) < 600:
+        return date, ""
     return date, body.strip()
+
+
+def image_date(url):
+    """Fallback date from image filenames, e.g. Data-Points-2026.12.07.webp."""
+    m = re.search(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", url or "")
+    if m:
+        y, mo, d = map(int, m.groups())
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y}-{mo:02d}-{d:02d}"
+    return None
 
 
 def md_to_html(md):
@@ -299,11 +316,15 @@ def main():
                 merged.append(prev)
                 continue
             art = articles.get(it["link"])
-            date, body = parse_article(art) if art else (None, "")
-            if date and body:
+            adate, body = parse_article(art) if art else (None, "")
+            date = adate or it.get("date") or (prev or {}).get("date") or image_date(it.get("image"))
+            if body:
                 it = {**it, "date": date, "body_html": md_to_html(body)}
-                known[it["link"]] = it
-                changed = True
+                if date:
+                    known[it["link"]] = it
+                    changed = True
+                else:
+                    log(f"body but no date for {it['link']} — will retry next run")
             else:
                 log(f"incomplete fetch for {it['link']} — will retry next run")
                 base = prev or it
