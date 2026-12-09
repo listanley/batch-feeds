@@ -23,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -46,8 +47,11 @@ def log(msg):
 
 
 def fetch(urls):
-    """web_extract in batches of 5; return {url: content} for successes."""
-    out = {}
+    """web_extract in batches of 5; return {url: content} for successes.
+
+    Paced + one retry round: the keyless extract backend rate-limits bursts.
+    """
+    out, failed = {}, []
     for i in range(0, len(urls), 5):
         batch = urls[i:i + 5]
         res = web_extract(batch, char_limit=30000)
@@ -55,21 +59,35 @@ def fetch(urls):
             if r.get("content") and not r.get("error"):
                 out[r["url"]] = r["content"]
             else:
-                log(f"FETCH FAIL {r.get('url')}: {r.get('error')}")
+                failed.append(r.get("url"))
+                log(f"FETCH FAIL {r.get('url')}: {str(r.get('error'))[:120]}")
+        if i + 5 < len(urls):
+            time.sleep(2)
+    if failed:
+        time.sleep(8)
+        log(f"retrying {len(failed)} failed URLs")
+        for i in range(0, len(failed), 5):
+            res = web_extract(failed[i:i + 5], char_limit=30000)
+            for r in res.get("results", []):
+                if r.get("content") and not r.get("error"):
+                    out[r["url"]] = r["content"]
+            if i + 5 < len(failed):
+                time.sleep(2)
     return out
 
 
 def parse_tag_page(md):
     """Parse items from the tag page markdown.
 
-    The extractor emits two layouts (varies between calls):
+    The extractor emits three layouts (varies between calls):
       A: ### [title](link) \\n excerpt
       B: ### title \\n excerpt \\n [title](link)![next image]...
-    Images use the article title as alt text in both layouts.
+      C: nav chrome + ## title \\n excerpt \\n Month D, YYYY · N min read \\n [](link)
+    Images use the article title as alt text (A/B); C carries dates inline.
     """
     images = {alt.strip(): url for alt, url in IMG_RE.findall(md)}
     items, seen = [], set()
-    chunks = re.split(r"^###\s+", md, flags=re.M)[1:]
+    chunks = re.split(r"^#{2,3}\s+", md, flags=re.M)[1:]
     for chunk in chunks:
         lines = chunk.split("\n")
         head = lines[0].strip()
@@ -82,38 +100,63 @@ def parse_tag_page(md):
         if link in seen:
             continue
         seen.add(link)
-        excerpt = ""
+        excerpt, date = "", None
         for ln in lines[1:]:
             s = ln.strip()
             if not s or s[0] in "![#":
                 continue
-            excerpt = s
-            break
+            dm = re.match(r"^([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s+(\d{4})", s)
+            if dm:
+                mon = MONTHS.get(dm.group(1).lower())
+                if mon:
+                    date = f"{dm.group(3)}-{mon:02d}-{int(dm.group(2)):02d}"
+                continue
+            if not excerpt:
+                excerpt = s
         items.append({
             "title": title,
             "link": link,
             "excerpt": excerpt,
             "image": images.get(title, ""),
+            "date": date,
         })
     return items
 
 
+MONTHS = {m.lower(): i + 1 for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July",
+     "August", "September", "October", "November", "December"])}
+MONTHS.update({m[:3].lower(): v for m, v in list(MONTHS.items()) if len(m) > 3})
+
+
 def parse_article(md):
-    """Return (iso_date or None, body_markdown)."""
+    """Return (iso_date or None, body_markdown).
+
+    Two extractor layouts: with a 'Published: YYYY-MM-DD' metadata header,
+    or bare page text with an inline 'Published Dec 04, 2026' line. A real
+    article always has one of these; nav-chrome/challenge pages have neither,
+    so date=None doubles as the validity gate.
+    """
     date = None
     m = re.search(r"^Published:\s*(\d{4}-\d{2}-\d{2})", md, re.M)
     if m:
         date = m.group(1)
-    # body starts after the metadata header (URL:/Published:/Author: lines)
     lines = md.split("\n")
-    start = 0
-    for i, ln in enumerate(lines[:12]):
-        if ln.startswith(("URL:", "Published:", "Author:")):
-            start = i + 1
-    body = "\n".join(lines[start:]).strip()
-    # drop duplicated title / "Published Mon DD, YYYY" lines at the top
+    # cut everything up to & incl. the last 'Published ...' line in the head
+    cut = 0
+    for i, ln in enumerate(lines[:15]):
+        pm = re.match(r"^Published:?\s+([A-Za-z]{3,9})\.?\s+(\d{1,2}),\s+(\d{4})", ln.strip())
+        if pm:
+            mon = MONTHS.get(pm.group(1).lower())
+            if mon:
+                date = date or f"{pm.group(3)}-{mon:02d}-{int(pm.group(2)):02d}"
+            cut = i + 1
+        elif ln.strip().startswith("Published:"):
+            cut = i + 1
+    if date is None:
+        return None, ""
+    body = "\n".join(lines[cut:]).strip()
     body = re.sub(r"^(#[^\n]*\n+)+", "", body)
-    body = re.sub(r"^Published\s+[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\s*\n+", "", body)
     body = re.sub(r"\n*©\s*\d{4}\s*DeepLearning\.AI\s*$", "", body)
     return date, body.strip()
 
@@ -238,7 +281,8 @@ def main():
         parsed[tag] = items
         known = state.get(tag, {})
         for it in items:
-            if it["link"] not in known:
+            prev = known.get(it["link"])
+            if not (prev and prev.get("date") and prev.get("body_html")):
                 new_urls.append(it["link"])
     new_urls = list(dict.fromkeys(new_urls))
     log(f"new articles to fetch: {len(new_urls)}")
@@ -250,18 +294,20 @@ def main():
         merged = []
         for it in items[:MAX_ITEMS]:
             prev = known.get(it["link"])
-            if prev:
+            if prev and prev.get("date") and prev.get("body_html"):
                 merged.append(prev)
                 continue
             art = articles.get(it["link"])
-            if art:
-                date, body = parse_article(art)
+            date, body = parse_article(art) if art else (None, "")
+            if date and body:
                 it = {**it, "date": date, "body_html": md_to_html(body)}
+                known[it["link"]] = it
+                changed = True
             else:
-                log(f"no body for {it['link']} — excerpt only")
+                log(f"incomplete fetch for {it['link']} — will retry next run")
+                if prev:
+                    it = prev
             merged.append(it)
-            known[it["link"]] = it
-            changed = True
         # prune state to what we keep
         keep = {it["link"] for it in merged}
         state[tag] = {k: v for k, v in known.items() if k in keep}
