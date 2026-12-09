@@ -310,32 +310,29 @@ def main():
         known = state.get(tag, {})
         merged, in_parse = [], set()
         for it in items[:MAX_ITEMS]:
-            in_parse.add(it["link"])
-            prev = known.get(it["link"])
-            if prev and prev.get("date") and prev.get("body_html"):
-                merged.append(prev)
-                continue
-            art = articles.get(it["link"])
+            link = it["link"]
+            in_parse.add(link)
+            prev = known.get(link) or {}
+            art = articles.get(link)
             adate, body = parse_article(art) if art else (None, "")
-            date = adate or it.get("date") or (prev or {}).get("date") or image_date(it.get("image"))
-            if body:
-                it = {**it, "date": date, "body_html": md_to_html(body)}
+            date = adate or it.get("date") or prev.get("date") or image_date(it.get("image") or prev.get("image"))
+            body_html = md_to_html(body) if body else prev.get("body_html", "")
+            m_it = {**it, "date": date, "body_html": body_html}
+            if body_html:
+                known[link] = m_it
                 if date:
-                    known[it["link"]] = it
                     changed = True
                 else:
-                    log(f"body but no date for {it['link']} — will retry next run")
+                    log(f"body but no date for {link} — will retry next run")
             else:
-                log(f"incomplete fetch for {it['link']} — will retry next run")
-                base = prev or it
-                it = {**base, "body_html": ""}  # never emit unverified bodies
-            merged.append(it)
+                log(f"incomplete fetch for {link} — will retry next run")
+            merged.append(m_it)
         # a partial page extraction must never shrink the feed: keep older
-        # cached complete items that this parse didn't surface
+        # cached items (with body) that this parse didn't surface
         for link, prev in known.items():
             if len(merged) >= MAX_ITEMS:
                 break
-            if link not in in_parse and prev.get("date") and prev.get("body_html"):
+            if link not in in_parse and prev.get("body_html"):
                 merged.append(prev)
         if len(items) < len(known):
             log(f"{tag}: partial page ({len(items)} parsed vs {len(known)} cached) — merged")
