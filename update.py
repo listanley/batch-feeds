@@ -291,8 +291,9 @@ def main():
     changed = False
     for tag, items in parsed.items():
         known = state.get(tag, {})
-        merged = []
+        merged, in_parse = [], set()
         for it in items[:MAX_ITEMS]:
+            in_parse.add(it["link"])
             prev = known.get(it["link"])
             if prev and prev.get("date") and prev.get("body_html"):
                 merged.append(prev)
@@ -305,12 +306,19 @@ def main():
                 changed = True
             else:
                 log(f"incomplete fetch for {it['link']} — will retry next run")
-                if prev:
-                    it = prev
+                base = prev or it
+                it = {**base, "body_html": ""}  # never emit unverified bodies
             merged.append(it)
-        # prune state to what we keep
-        keep = {it["link"] for it in merged}
-        state[tag] = {k: v for k, v in known.items() if k in keep}
+        # a partial page extraction must never shrink the feed: keep older
+        # cached complete items that this parse didn't surface
+        for link, prev in known.items():
+            if len(merged) >= MAX_ITEMS:
+                break
+            if link not in in_parse and prev.get("date") and prev.get("body_html"):
+                merged.append(prev)
+        if len(items) < len(known):
+            log(f"{tag}: partial page ({len(items)} parsed vs {len(known)} cached) — merged")
+        state[tag] = dict(list(known.items())[:60])
         xml = build_rss(tag, TAGS[tag][0], merged)
         out = ROOT / f"{tag}.xml"
         if not out.exists() or out.read_text() != xml:
