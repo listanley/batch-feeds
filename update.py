@@ -336,7 +336,7 @@ def main():
             prev = known.get(link) or {}
             art = articles.get(link)
             adate, body = parse_article(art) if art else (None, "")
-            date = adate or it.get("date") or prev.get("date") or image_date(it.get("image") or prev.get("image"))
+            date = adate or it.get("date") or prev.get("date") or image_date(it.get("image") or prev.get("image")) or image_date(art)
             body_html = md_to_html(body) if body else prev.get("body_html", "")
             m_it = {**it, "date": date, "body_html": body_html}
             if body_html:
@@ -353,7 +353,7 @@ def main():
         for link, prev in known.items():
             if len(merged) >= MAX_ITEMS:
                 break
-            if link not in in_parse and prev.get("body_html"):
+            if link not in in_parse and prev.get("title"):
                 merged.append(prev)
         if len(items) < len(known):
             log(f"{tag}: partial page ({len(items)} parsed vs {len(known)} cached) — merged")
