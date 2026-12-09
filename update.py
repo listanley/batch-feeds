@@ -37,12 +37,8 @@ TAGS = {
     "research": ("Machine Learning Research", "https://www.deeplearning.ai/the-batch/tag/research"),
 }
 MAX_ITEMS = 20
-ITEM_RE = re.compile(
-    r"!\[[^\]]*\]\((?P<img>[^)\s]+)[^)]*\)\s*\n+"
-    r"\[[^\]]+\]\([^)]+\)\s*\n+"
-    r"### \[(?P<title>[^\]]+)\]\((?P<link>https://www\.deeplearning\.ai/the-batch/[^)]+)\)\s*\n+"
-    r"(?P<excerpt>[^\n#]+)"
-)
+ARTICLE_LINK_RE = re.compile(r"\((https://www\.deeplearning\.ai/the-batch/(?!tag/)[^)\s]+)\)")
+IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)[^)]*\)")
 
 
 def log(msg):
@@ -64,13 +60,40 @@ def fetch(urls):
 
 
 def parse_tag_page(md):
-    items = []
-    for m in ITEM_RE.finditer(md):
+    """Parse items from the tag page markdown.
+
+    The extractor emits two layouts (varies between calls):
+      A: ### [title](link) \\n excerpt
+      B: ### title \\n excerpt \\n [title](link)![next image]...
+    Images use the article title as alt text in both layouts.
+    """
+    images = {alt.strip(): url for alt, url in IMG_RE.findall(md)}
+    items, seen = [], set()
+    chunks = re.split(r"^###\s+", md, flags=re.M)[1:]
+    for chunk in chunks:
+        lines = chunk.split("\n")
+        head = lines[0].strip()
+        m = re.match(r"\[([^\]]+)\]", head)
+        title = (m.group(1) if m else head).strip()
+        lm = ARTICLE_LINK_RE.search(chunk)
+        if not lm or not title:
+            continue
+        link = lm.group(1)
+        if link in seen:
+            continue
+        seen.add(link)
+        excerpt = ""
+        for ln in lines[1:]:
+            s = ln.strip()
+            if not s or s[0] in "![#":
+                continue
+            excerpt = s
+            break
         items.append({
-            "title": m.group("title").strip(),
-            "link": m.group("link").strip(),
-            "excerpt": m.group("excerpt").strip(),
-            "image": m.group("img").strip(),
+            "title": title,
+            "link": link,
+            "excerpt": excerpt,
+            "image": images.get(title, ""),
         })
     return items
 
